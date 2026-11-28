@@ -41,7 +41,13 @@ export async function runDebateMetaAction(
     return reply({ ok: true, items });
   }
 
-  const caseSetupId = Number(body.caseSetupId);
+  // Número, ou texto só de dígitos. Sem isso `Number(true)` virava 1 e `Number([310])`, 310.
+  const rawId = body.caseSetupId;
+  const caseSetupId = typeof rawId === "number"
+    ? rawId
+    : typeof rawId === "string" && /^\d+$/.test(rawId.trim())
+      ? Number(rawId.trim())
+      : NaN;
   if (!Number.isInteger(caseSetupId) || caseSetupId <= 0) {
     return reply({ ok: false, error: "roleplay inválido" }, 400);
   }

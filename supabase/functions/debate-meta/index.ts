@@ -40,7 +40,9 @@ Deno.serve(async (req) => {
   if (denied) return denied;
 
   try {
-    const body = await req.json().catch(() => ({}));
+    // Corpo `null` ou que não é objeto vira `{}`: a ação padrão responde 400, não 500.
+    const parsed = await req.json().catch(() => ({}));
+    const body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     const action = typeof body.action === "string" ? body.action : "list";
     const connectionId = typeof body.connectionId === "string" ? body.connectionId : "";
     if (!connectionId) return json({ ok: false, error: "escolha a conta" }, 400);

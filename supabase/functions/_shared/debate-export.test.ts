@@ -365,6 +365,20 @@ describe("tema do catálogo inválido", () => {
     expect(created).toEqual({});
   });
 
+  // O lado decide em que metade do tema o roleplay entra no app de Debates. Sem esta
+  // trava, qualquer valor fora de "contra" era cadastrado como "defesa".
+  it.each([[undefined], [""], ["ataque"], ["Contra"]])(
+    "lado do aluno %j: 422 antes de criar, em vez de cadastrar como defesa",
+    async (lado) => {
+      const err = await run(makeDraft({ debate: { lado_aluno: lado as never }, debate_meta: META })).catch((e) => e);
+
+      expect(err).toBeInstanceOf(PerfectingError);
+      expect(err.status).toBe(422);
+      expect(err.detail.issues).toContain("lado do aluno inválido");
+      for (const [name, fn] of networkFns()) expect(fn, name).not.toHaveBeenCalled();
+    },
+  );
+
   it("moção acima de 600 caracteres também barra o cadastro antes de criar", async () => {
     const mocao = `${"Quem culpa os outros não melhora. ".repeat(18)}`;
     expect(mocao.trim().length).toBeGreaterThan(600);

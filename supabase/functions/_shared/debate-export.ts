@@ -155,6 +155,11 @@ export async function exportDebateDraft(
   const metaRef = parseDebateMetaRef(draft.scenario?.debate_meta);
   if (metaRef) {
     const metaIssues = debateMetaIssues(debateMetaPayload(debate, metaRef));
+    // Lado fora do esperado cairia calado em "defesa" no catálogo (o lado oposto, se vier
+    // "ataque", a palavra da própria Perfecting): recusa antes de criar qualquer coisa.
+    if (debate.lado_aluno !== "contra" && debate.lado_aluno !== "a_favor") {
+      metaIssues.push("lado do aluno inválido");
+    }
     if (metaIssues.length > 0) {
       throw new PerfectingError(422, {
         message: "cadastro do tema no app de Debates com problema: nada foi criado na conta",
