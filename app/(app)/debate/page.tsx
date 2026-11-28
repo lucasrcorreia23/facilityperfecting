@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Checkbox, Input, Select, SelectItem, Textarea, addToast } from "@heroui/react";
 import { ArrowUpTrayIcon, SparklesIcon } from "@heroicons/react/24/outline";
@@ -65,11 +65,13 @@ const EMPTY_ANCHORS: DebateAnchors = {
   tema: "",
   mocao: "",
   lado_aluno: "contra",
-  oponente_nome: "",
+  // A oponente dos temas que já estão no ar. Troque se o material trouxer outra.
+  oponente_nome: "Manuela Rocha",
   oponente_idade: 14,
   oponente_genero: "feminino",
 };
 
+const LAST_CONNECTION_KEY = "facility:debate:last-connection";
 const lines = (v: string) => v.split("\n").map((s) => s.trim()).filter(Boolean);
 const codes = (v: string) => v.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
 /** Livro da calibragem. Hoje há um só no catálogo; o seletor aparece quando houver dois. */
@@ -96,7 +98,8 @@ export default function DebatePage() {
   const [filePath, setFilePath] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [processing, setProcessing] = useState(false);
-  const [draft, setDraft] = useState<DebateDraft | null>(null);
+  const [draftState, setDraft] = useState<DebateDraft | null>(null);
+  const draft = draftState;
   const [generator, setGenerator] = useState<GeneratorManifest | null>(null);
   const [confirm, setConfirm] = useState<ConfirmConfig | null>(null);
   const [sendOpen, setSendOpen] = useState(false);
@@ -113,12 +116,35 @@ export default function DebatePage() {
   const [sentMeta, setSentMeta] = useState<"registered" | "failed" | "none" | null>(null);
   const [sentWarnings, setSentWarnings] = useState<string[]>([]);
   const debateCard = useRef<HTMLDivElement>(null);
+  /** "Gerar e enviar" em andamento: processa com IA e, sem pendência, já cria na conta. */
+  const [autoRunning, setAutoRunning] = useState(false);
+  /** Abre o que foi gerado para leitura e edição (sempre aberto quando há pendência). */
+  const [reviewOpen, setReviewOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   /** Rascunho já gravado para este conteúdo: "Tentar de novo" reenvia o mesmo, sem duplicar. */
   const sentDraftRef = useRef<{ sig: string; id: string } | null>(null);
 
+  // A conta usada da última vez já vem escolhida: quem calibra um livro inteiro usa sempre a mesma.
+  const restoredConnection = useRef(false);
+  useEffect(() => {
+    if (restoredConnection.current || !connections) return;
+    restoredConnection.current = true;
+    let saved = "";
+    try {
+      saved = window.localStorage.getItem(LAST_CONNECTION_KEY) ?? "";
+    } catch {
+      /* sem armazenamento local: escolhe na mão */
+    }
+    if (saved && connections.some((c) => c.id === saved && c.target_user_id != null)) void changeConnection(saved);
+  }, [connections]);
+
   async function changeConnection(id: string) {
     setConnectionId(id);
+    try {
+      if (id) window.localStorage.setItem(LAST_CONNECTION_KEY, id);
+    } catch {
+      /* idem */
+    }
     setMethodologies([]);
     setMethodologyId("");
     setSteps([]);
@@ -179,19 +205,76 @@ export default function DebatePage() {
     Number.isInteger(anchors.oponente_idade) && anchors.oponente_idade >= 8;
   const canProcess = Boolean(connectionId && steps.length > 0 && anchorsReady && text.trim());
 
-  async function handleProcess() {
-    if (!canProcess) return;
+  /** Processa o material com IA. Devolve o rascunho (e o manifesto), ou null se falhou. */
+  async function handleProcess(): Promise<{ draft: DebateDraft; generator: GeneratorManifest | null } | null> {
+    if (!canProcess) return null;
     setProcessing(true);
     try {
       const { result, generator: g, warnings } = await processDebateImport({ text, anchors, steps, connectionId });
-      setDraft(mergeDebateAiResult(emptyDebateDraft(anchors, steps), result));
+      const next = mergeDebateAiResult(emptyDebateDraft(anchors, steps), result);
+      setDraft(next);
       setGenerator(g);
       for (const w of warnings) addToast({ title: "Aviso", description: w, color: "warning" });
+      return { draft: next, generator: g };
     } catch (e) {
       addToast({ title: "Falha ao processar", description: e instanceof Error ? e.message : String(e), color: "danger" });
+      return null;
     } finally {
       setProcessing(false);
     }
+  }
+
+  /** Só gera, para ler e editar antes de enviar. */
+  async function generateForReview() {
+    const got = await handleProcess();
+    if (got) setReviewOpen(true);
+  }
+
+  /**
+   * O caminho curto: gera e, se nada impedir, cria na conta em seguida. Com pendência
+   * (campo faltando, termo reservado), para no rascunho aberto para a pessoa corrigir.
+   */
+  async function generateAndSend() {
+    setAutoRunning(true);
+    try {
+      const got = await handleProcess();
+      if (!got) return;
+      const blocking = [
+        ...debateDraftIssues(got.draft, steps),
+        ...findReservedTerms(debateBuyerTexts(got.draft)).filter((i) => i.nivel === "erro").map(describeBuyerTextIssue),
+      ];
+      if (blocking.length > 0) {
+        setReviewOpen(true);
+        addToast({
+          title: "Gerado, mas ainda não enviado",
+          description: `${blocking.length} ponto(s) para corrigir antes de enviar. O rascunho está aberto abaixo.`,
+          color: "warning",
+        });
+        return;
+      }
+      await runSend(got.draft, got.generator);
+    } finally {
+      setAutoRunning(false);
+    }
+  }
+
+  function askGenerateAndSend() {
+    setConfirm({
+      title: "Gerar e criar o debate nesta conta?",
+      message: (
+        <span className="flex flex-col gap-3">
+          <DestinationSummary destinations={[{ connection }]} />
+          <span>
+            A IA monta a oponente, as etapas, os contra-argumentos e as regras a partir do material, e o roleplay é criado
+            na conta em seguida. {theme
+              ? `Entra no tema "${theme.name}" do app de Debates, despublicado: os alunos só veem depois de você publicar pelo quadro.`
+              : "Debate avulso: não entra na estante do app de Debates."}
+          </span>
+        </span>
+      ),
+      confirmLabel: isProduction(connection) ? "Gerar e criar em produção" : "Gerar e criar",
+      onConfirm: () => void generateAndSend(),
+    });
   }
 
   /** Âncora editada depois de processar vale também no rascunho. */
@@ -250,7 +333,10 @@ export default function DebatePage() {
   );
   useUnsavedGuard(hasContent && !(sentSig !== null && sentSig === draftSig));
 
-  async function runSend() {
+  async function runSend(draftArg?: DebateDraft, generatorArg?: GeneratorManifest | null) {
+    // O envio automático passa o rascunho recém-gerado: o estado ainda não assentou.
+    const draft = draftArg ?? draftState;
+    const generatorToSend = generatorArg === undefined ? generator : generatorArg;
     if (!draft || !methodology) return;
     setSendOpen(true);
     setSendStatus("sending");
@@ -274,7 +360,7 @@ export default function DebatePage() {
           methodology_slug: methodology.slug,
           role_play_status_id: status === NO_STATUS ? null : Number(status),
         },
-        generator,
+        generator: generatorToSend,
         generationOutput: null,
       })).draftId;
       sentDraftRef.current = { sig, id: draftId };
@@ -340,6 +426,11 @@ export default function DebatePage() {
     });
   }
 
+  const busy = processing || autoRunning || (sendOpen && sendStatus === "sending");
+  // Este tema e este lado acabaram de ser criados: gerar de novo criaria outro roleplay.
+  const justSent = sentSig !== null && sentSig === draftSig;
+  const showReview = reviewOpen || issues.length > 0 || lintErrors.length > 0;
+
   return (
     <div className="flex flex-col gap-6 max-w-4xl">
       <PageHeader
@@ -347,8 +438,8 @@ export default function DebatePage() {
         description="Roleplay de debate: o aluno debate com uma oponente de IA a partir de uma obra. Vai para a conta no motor de debate, com persona, conteúdo por etapa, contra-argumentos e regras."
       />
 
-      <Card className="p-4 sm:p-6 flex flex-col gap-5">
-        <SectionTitle title="Destino" hint="A metodologia é da conta: o conteúdo é gerado por etapa dela." />
+      <Card className="p-4 sm:p-6 flex flex-col gap-4">
+        <SectionTitle title="1. Conta" hint="Onde o debate é criado. A última conta usada já vem escolhida." />
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <ConnectionPicker
             connections={connections}
@@ -358,6 +449,12 @@ export default function DebatePage() {
             onRetry={reloadConnections}
             isRequired
           />
+        </div>
+        <details className="text-sm">
+          <summary className="cursor-pointer text-slate-500 hover:text-slate-700">
+            Opções da conta{methodology ? ` · ${methodology.name}` : ""}
+          </summary>
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-4">
           <Select
             label="Metodologia"
             labelPlacement="outside-top"
@@ -404,24 +501,20 @@ export default function DebatePage() {
               </SelectItem>
             ))}
           </Select>
-        </div>
+          </div>
+        </details>
+        {connectionId && !loadingDest && steps.length === 0 && (
+          <p className="rounded-sm bg-amber-50 p-3 text-sm text-amber-900">
+            Esta conta não tem a metodologia de debate (PROVAR) escolhida. Abra &quot;Opções da conta&quot; e escolha a metodologia.
+          </p>
+        )}
       </Card>
 
       <Card className="p-4 sm:p-6 flex flex-col gap-4">
         <SectionTitle
-          title={`Calibragem · ${book.title}`}
-          hint="Escolha o tema e o lado do aluno. O quadro mostra o que a conta escolhida já tem."
+          title={`2. Tema · ${book.title}`}
+          hint="Clique em Calibrar no tema e no lado do aluno. O quadro mostra o que a conta já tem."
         />
-        <ol className="list-decimal pl-5 text-sm text-slate-600 space-y-0.5">
-          <li>Escolha a conta e clique em <b>Calibrar</b> no tema e no lado que faltam.</li>
-          <li>Cole o material daquele tema e daquele lado, dê nome à oponente e processe com IA.</li>
-          <li>Revise o rascunho com o livro aberto e envie. Ele entra na conta fora da vista dos alunos.</li>
-          <li>
-            Teste a oponente numa chamada: abra o link do roleplay no quadro, logado na conta (pelo admin, &quot;Acessar como
-            Admin&quot;). Ajuste em Calibração, se precisar.
-          </li>
-          <li>Quando estiver bom, clique em <b>Publicar</b> no quadro: o tema sai de &quot;Em breve&quot; no app de Debates.</li>
-        </ol>
         <CalibrationBoard
           connection={connection}
           book={book}
@@ -433,16 +526,13 @@ export default function DebatePage() {
       </Card>
 
       <div ref={debateCard} className="scroll-mt-4" />
-      <Card className="p-4 sm:p-6 flex flex-col gap-5">
-        <SectionTitle
-          title="O debate"
-          hint="Fixos: a IA usa exatamente estes valores em todas as partes, e nunca os inventa."
-        />
+
+      <Card className="p-4 sm:p-6 flex flex-col gap-4">
+        <SectionTitle title="3. Material" hint="Cole o material deste tema e deste lado (ou envie PDF, DOCX). É tudo o que a IA usa." />
         {theme ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
             <span>
-              Tema do catálogo: <b>{theme.name}</b> (<span className="font-mono">{theme.key}</span>) ·{" "}
-              {studentSideLabel(studentSideFor(anchors.lado_aluno)).toLowerCase()}. Obra, tema e moção ficam iguais aos do app de Debates.
+              <b>{theme.name}</b> · {studentSideLabel(studentSideFor(anchors.lado_aluno)).toLowerCase()} · moção: “{theme.motion}”
             </span>
             <button type="button" className="text-xs font-medium underline" onClick={() => setThemeRef(null)}>
               Soltar do catálogo
@@ -450,10 +540,38 @@ export default function DebatePage() {
           </div>
         ) : (
           <p className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
-            Debate avulso: sem tema do catálogo, o roleplay é criado na conta mas não aparece na estante do app de Debates.
-            Para calibrar um tema do livro, escolha-o no quadro acima.
+            Nenhum tema escolhido. Escolha um no quadro acima, ou preencha obra, tema e moção em &quot;Detalhes&quot; para um
+            debate avulso (que não aparece na estante do app de Debates).
           </p>
         )}
+        <Textarea value={text} onValueChange={setText} minRows={6} radius="sm" variant="bordered"
+          placeholder="Cole o material aqui" classNames={{ input: "h-48 overflow-y-auto resize-y" }} />
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <div className="md:col-span-2">
+          <Input label="Nome da oponente" labelPlacement="outside" value={anchors.oponente_nome}
+            onValueChange={(v) => updateAnchors({ oponente_nome: v })} radius="sm" variant="bordered" classNames={field} />
+          </div>
+          <Input label="Idade" labelPlacement="outside" type="number" value={String(anchors.oponente_idade)}
+            onValueChange={(v) => updateAnchors({ oponente_idade: Number(v) })} radius="sm" variant="bordered" classNames={field} />
+        <Select
+          label="Gênero da oponente"
+          labelPlacement="outside-top"
+          selectedKeys={[anchors.oponente_genero]}
+          onSelectionChange={(k) => updateAnchors({ oponente_genero: String(Array.from(k)[0]) === "masculino" ? "masculino" : "feminino" })}
+          radius="sm"
+          variant="bordered"
+          classNames={managerSelectClassNames}
+                  >
+          <SelectItem key="feminino">Feminino</SelectItem>
+          <SelectItem key="masculino">Masculino</SelectItem>
+        </Select>
+        </div>
+        <p className="-mt-2 text-xs text-slate-500">
+          A oponente entra com este nome em todas as falas. Se o material trouxer outra, troque aqui antes de gerar.
+        </p>
+        <details className="text-sm" open={!theme}>
+          <summary className="cursor-pointer text-slate-500 hover:text-slate-700">Detalhes</summary>
+          <div className="mt-3 flex flex-col gap-4">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Input label="Obra" labelPlacement="outside" placeholder='"Título", de Autor' value={anchors.obra}
             onValueChange={(v) => updateAnchors({ obra: v })} radius="sm" variant="bordered" classNames={field} isReadOnly={Boolean(theme)} />
@@ -463,7 +581,7 @@ export default function DebatePage() {
         <Input label="Moção" labelPlacement="outside" placeholder="A frase que um lado sustenta e o outro contesta"
           value={anchors.mocao} onValueChange={(v) => updateAnchors({ mocao: v })} radius="sm" variant="bordered" classNames={field}
           isReadOnly={Boolean(theme)} />
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Select
             label="Lado do aluno"
             labelPlacement="outside-top"
@@ -472,40 +590,17 @@ export default function DebatePage() {
             radius="sm"
             variant="bordered"
             classNames={managerSelectClassNames}
-            className="md:col-span-2"
           >
             <SelectItem key="contra">Contesta a moção</SelectItem>
             <SelectItem key="a_favor">Sustenta a moção</SelectItem>
           </Select>
-          <Input label="Nome da oponente" labelPlacement="outside" value={anchors.oponente_nome}
-            onValueChange={(v) => updateAnchors({ oponente_nome: v })} radius="sm" variant="bordered" classNames={field} />
-          <Input label="Idade" labelPlacement="outside" type="number" value={String(anchors.oponente_idade)}
-            onValueChange={(v) => updateAnchors({ oponente_idade: Number(v) })} radius="sm" variant="bordered" classNames={field} />
-        </div>
-        <Select
-          label="Gênero da oponente"
-          labelPlacement="outside-top"
-          selectedKeys={[anchors.oponente_genero]}
-          onSelectionChange={(k) => updateAnchors({ oponente_genero: String(Array.from(k)[0]) === "masculino" ? "masculino" : "feminino" })}
-          radius="sm"
-          variant="bordered"
-          classNames={managerSelectClassNames}
-          className="md:w-1/2"
-          description="Dá a concordância das falas e escolhe a voz e o avatar da faixa de idade."
-        >
-          <SelectItem key="feminino">Feminino</SelectItem>
-          <SelectItem key="masculino">Masculino</SelectItem>
-        </Select>
-        {theme && (
+              {theme && (
           <Input label="Códigos da BNCC" labelPlacement="outside" value={bncc} onValueChange={setBncc}
             description="Separados por vírgula. Aparecem no resultado do aluno no app de Debates." radius="sm" variant="bordered" classNames={field} />
-        )}
-      </Card>
-
-      <Card className="p-4 sm:p-6 flex flex-col gap-4">
-        <SectionTitle title="Material" hint="A obra processada, o pacote do debate ou anotações. PDF, DOCX ou texto colado." />
-        <Textarea value={text} onValueChange={setText} minRows={8} radius="sm" variant="bordered"
-          placeholder="Cole o material aqui" classNames={{ input: "h-72 overflow-y-auto resize-y" }} />
+              )}
+            </div>
+          </div>
+        </details>
         <div className="flex flex-wrap items-center gap-3">
           <input ref={fileInput} type="file" multiple accept=".pdf,.docx,.md" className="hidden"
             onChange={(e) => {
@@ -519,20 +614,46 @@ export default function DebatePage() {
           </Button>
           {fileNames.length > 0 && <span className="text-xs text-slate-500">{fileNames.join(", ")}</span>}
           <div className="flex-1" />
-          <Button onPress={() => void handleProcess()} isDisabled={!canProcess} isLoading={processing}
-            startContent={!processing ? <SparklesIcon className="w-4 h-4" /> : undefined}>
-            {draft ? "Processar de novo" : "Processar com IA"}
+          <Button variant="link" onPress={() => void generateForReview()} isDisabled={!canProcess || busy || justSent}>
+            Gerar e revisar antes
+          </Button>
+          <Button onPress={askGenerateAndSend} isDisabled={!canProcess || busy || justSent} isLoading={processing || autoRunning}
+            startContent={!(processing || autoRunning) ? <SparklesIcon className="w-4 h-4" /> : undefined}>
+            {processing ? "Gerando…" : "Gerar e enviar"}
           </Button>
         </div>
-        {!canProcess && !processing && (
+        {!canProcess && !busy && (
           <p className="text-xs text-slate-500">
-            Para processar: conta, metodologia, os campos do debate e o material.
+            Falta: {[
+              !connectionId && "a conta",
+              connectionId && steps.length === 0 && "a metodologia da conta",
+              !(anchors.obra.trim() && anchors.tema.trim() && anchors.mocao.trim()) && "o tema",
+              !anchors.oponente_nome.trim() && "o nome da oponente",
+              !text.trim() && "o material",
+            ].filter(Boolean).join(", ")}.
+          </p>
+        )}
+        {justSent && (
+          <p className="text-sm text-emerald-800">
+            Criado{sentCaseSetup ? `: roleplay ${sentCaseSetup}` : ""}. Para o próximo, clique em Calibrar em outro tema ou lado no quadro.
+          </p>
+        )}
+        {processing && (
+          <p className="text-xs text-slate-500">
+            A IA está montando a oponente e as etapas. Costuma levar de um a dois minutos; pode deixar a aba aberta.
           </p>
         )}
       </Card>
 
       {draft && (
-        <>
+        <details open={showReview} onToggle={(e) => setReviewOpen((e.target as HTMLDetailsElement).open)}
+          className="flex flex-col gap-6">
+          <summary className="cursor-pointer rounded-sm border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700">
+            O que foi gerado: {draft.titulo.trim() || draft.tema} · {draft.etapas.length} etapa(s), {draft.objecoes.length}{" "}
+            contra-argumento(s), {draft.guardrails.length} regra(s)
+            <span className="ml-2 font-normal text-slate-500">(abrir para ler e editar)</span>
+          </summary>
+          <div className="mt-6 flex flex-col gap-6">
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
             <SectionTitle title="Roleplay" hint="O que o aluno vê no card e no fim da chamada." />
             <Input label="Título" labelPlacement="outside" value={draft.titulo} onValueChange={(v) => update({ titulo: v })}
@@ -633,9 +754,12 @@ export default function DebatePage() {
           )}
 
           <div className="flex items-center justify-end gap-4">
-            <Button onPress={askSend} isDisabled={!canSend}>Enviar debate</Button>
+            <Button onPress={askSend} isDisabled={!canSend || busy}>
+              {sentCaseSetup ? "Enviar de novo (cria outro roleplay)" : "Enviar debate"}
+            </Button>
           </div>
-        </>
+          </div>
+        </details>
       )}
 
       <ConfirmDialog config={confirm} onClose={() => setConfirm(null)} />
