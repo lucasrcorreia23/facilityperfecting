@@ -61,12 +61,14 @@ import {
   patchStepKnowledge,
   type PerfectingEnv,
   PerfectingError,
+  putDebateMeta,
   putCaseSetupFeedbackConfig,
   putCaseSetupFields,
   resolveMethodologyId,
   roleplayStatusIdFrom,
   runCaseSetupRepairStep,
 } from "./perfecting.ts";
+import { debateMetaIssues, debateMetaPayload, parseDebateMetaRef } from "./debate-catalog.ts";
 import { debateLengthChecks, lengthIssues } from "./perfecting-limits.ts";
 import { guardrailRemoteName, pickFreeName, withNameMark } from "./remote-names.ts";
 import type { SendCreated } from "./send-progress.ts";
@@ -91,6 +93,12 @@ export interface DebateExportResult {
   elevenlabsAgentId: string | null;
   personaId: number;
   warnings: string[];
+  /**
+   * Cadastro no catálogo do app de Debates: "registered" = gravado (despublicado),
+   * "failed" = o roleplay existe mas o cadastro não entrou, "none" = rascunho sem tema
+   * do catálogo (debate avulso, que não aparece no app de Debates).
+   */
+  debateMeta: "registered" | "failed" | "none";
   /** Ids criados, para desfazer à mão se o envio parar no meio. */
   created: Record<string, unknown>;
 }
@@ -141,6 +149,17 @@ export async function exportDebateDraft(
   const d = draft.scenario?.debate as DebateDraft | undefined;
   const warnings = assertDebateReady(d);
   const debate = d as DebateDraft;
+  // Tema do catálogo: conferido antes de qualquer escrita, como o resto do rascunho.
+  const metaRef = parseDebateMetaRef(draft.scenario?.debate_meta);
+  if (metaRef) {
+    const metaIssues = debateMetaIssues(debateMetaPayload(debate, metaRef));
+    if (metaIssues.length > 0) {
+      throw new PerfectingError(422, {
+        message: "cadastro do tema no app de Debates com problema: nada foi criado na conta",
+        issues: metaIssues,
+      });
+    }
+  }
   // O objeto é de quem chama: se o envio lançar, os ids já criados continuam nele.
   const created: SendCreated = hooks.created ?? {};
   const noteCreated = async (patch: Record<string, unknown>) => {
@@ -303,7 +322,25 @@ export async function exportDebateDraft(
   }
   if (!elevenlabsAgentId) warnings.push("roleplay sem agente de voz: a chamada não abre até ele ser criado");
 
-  return { caseSetupId, elevenlabsAgentId, personaId, warnings, created };
+  // Cadastro do tema por último: é ele que liga o roleplay à estante do app de Debates.
+  // Entra despublicado; publicar é um passo à parte, depois do teste da oponente. Falha
+  // aqui vira aviso: o roleplay está pronto e o cadastro pode ser refeito pelo quadro.
+  let debateMeta: DebateExportResult["debateMeta"] = "none";
+  if (metaRef) {
+    await setStep("debate_meta");
+    try {
+      await putDebateMeta(env, token, caseSetupId, debateMetaPayload(debate, metaRef, false));
+      debateMeta = "registered";
+      await noteCreated({ debate_meta: { book_slug: metaRef.book_slug, theme_key: metaRef.theme_key } });
+    } catch (e) {
+      debateMeta = "failed";
+      warnings.push(
+        `o roleplay foi criado, mas o cadastro do tema "${metaRef.theme_key}" no app de Debates não entrou: ${reason(e)}`,
+      );
+    }
+  }
+
+  return { caseSetupId, elevenlabsAgentId, personaId, warnings, debateMeta, created };
 }
 
 /**

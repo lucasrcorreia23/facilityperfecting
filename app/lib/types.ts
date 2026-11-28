@@ -1,4 +1,5 @@
 import type { DebateDraft } from "@/supabase/functions/_shared/debate";
+import type { DebateMetaRef } from "@/supabase/functions/_shared/debate-catalog";
 import type { GapAnswer } from "@/supabase/functions/_shared/gap-answers";
 /** Tipos do domínio do produto (espelham o schema Postgres em supabase/migrations). */
 
@@ -76,6 +77,11 @@ export interface ScenarioConfig {
   generation_mode?: GenerationMode | null;
   /** Modo debate: o rascunho inteiro (ver `_shared/debate.ts`). */
   debate?: DebateDraft | null;
+  /**
+   * Modo debate: livro e tema do catálogo do app de Debates. Com ele, o envio cadastra
+   * o roleplay no tema (despublicado); sem ele, é um debate avulso, fora da estante.
+   */
+  debate_meta?: DebateMetaRef | null;
   playbook_id?: number | null;
   playbook_name?: string | null;
   // Modo playbook, múltiplas personas: 1..10 (default 1 = comportamento antigo,

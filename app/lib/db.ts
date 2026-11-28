@@ -46,6 +46,7 @@ import {
   SendError,
 } from "@/app/lib/send-error";
 import type { DebateAnchors, MethodologyStepRef } from "@/supabase/functions/_shared/debate";
+import type { DebateMetaItem, DebateMetaPayload } from "@/supabase/functions/_shared/debate-catalog";
 import type { GapAnswer } from "@/supabase/functions/_shared/gap-answers";
 import {
   COHERENCE_DRAFT_FIELDS,
@@ -1501,6 +1502,43 @@ export async function listDestinationMethodologies(
     items: (data.items ?? []) as Methodology[],
     steps: (data.steps ?? null) as MethodologyStepRef[] | null,
   };
+}
+
+/** Catálogo de debates da conta (o que o app de Debates mostra), de um livro. */
+export async function listDebateMeta(connectionId: string, bookSlug: string): Promise<DebateMetaItem[]> {
+  const supabase = createClient();
+  const { data, error } = await supabase.functions.invoke("debate-meta", {
+    body: { action: "list", connectionId, bookSlug },
+  });
+  if (error) throw new Error(await functionErrorMessage(error, "Falha ao ler o catálogo de debates da conta"));
+  if (!data?.ok) throw new Error(describeFunctionError(data?.error ?? data));
+  return (data.items ?? []) as DebateMetaItem[];
+}
+
+/** Publica ou despublica um debate no app de Debates da conta. */
+export async function setDebatePublished(connectionId: string, caseSetupId: number, published: boolean) {
+  const supabase = createClient();
+  const { data, error } = await supabase.functions.invoke("debate-meta", {
+    body: { action: "set_published", connectionId, caseSetupId, published },
+  });
+  if (error) throw new Error(await functionErrorMessage(error, published ? "Falha ao publicar" : "Falha ao despublicar"));
+  if (!data?.ok) throw new Error(describeFunctionError(data?.error ?? data));
+  return (data.item ?? null) as DebateMetaItem | null;
+}
+
+/** Cadastra no tema (despublicado) um roleplay de debate que já está na conta. */
+export async function registerDebateMeta(
+  connectionId: string,
+  caseSetupId: number,
+  payload: Omit<DebateMetaPayload, "published">,
+) {
+  const supabase = createClient();
+  const { data, error } = await supabase.functions.invoke("debate-meta", {
+    body: { action: "register", connectionId, caseSetupId, payload },
+  });
+  if (error) throw new Error(await functionErrorMessage(error, "Falha ao cadastrar o tema"));
+  if (!data?.ok) throw new Error(describeFunctionError(data?.error ?? data));
+  return (data.item ?? null) as DebateMetaItem | null;
 }
 
 /** Processa o material no modo debate: devolve a saída crua das duas fatias. */

@@ -13,6 +13,7 @@ import { SectionTitle, TopicList } from "@/app/components/creation/dossier-edito
 import { ObjectionListEditor } from "@/app/components/content/objection-list-editor";
 import { GuardrailListEditor } from "@/app/components/content/guardrail-list-editor";
 import { ConnectionPicker } from "@/app/components/ui/connection-picker";
+import { CalibrationBoard } from "@/app/components/debate/calibration-board";
 import { DestinationSummary } from "@/app/components/ui/destination-summary";
 import { managerSelectClassNames } from "@/app/lib/select-classnames";
 import { useConnections } from "@/app/lib/use-connections";
@@ -39,6 +40,16 @@ import {
   sortSteps,
 } from "@/supabase/functions/_shared/debate";
 import { describeBuyerTextIssue, findReservedTerms } from "@/supabase/functions/_shared/buyer-text-lint";
+import {
+  DEBATE_BOOKS,
+  type DebateTheme,
+  findDebateBook,
+  findDebateTheme,
+  ladoAlunoFor,
+  type StudentSide,
+  studentSideFor,
+  studentSideLabel,
+} from "@/supabase/functions/_shared/debate-catalog";
 
 const DIFFICULTIES = [
   { key: "easy", label: "Fácil" },
@@ -59,6 +70,9 @@ const EMPTY_ANCHORS: DebateAnchors = {
 };
 
 const lines = (v: string) => v.split("\n").map((s) => s.trim()).filter(Boolean);
+const codes = (v: string) => v.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
+/** Livro da calibragem. Hoje há um só no catálogo; o seletor aparece quando houver dois. */
+const DEFAULT_BOOK = DEBATE_BOOKS[0];
 
 /**
  * Debate: o aluno debate com uma oponente de IA a partir de uma obra. Vai para a
@@ -90,6 +104,14 @@ export default function DebatePage() {
   const [sentCaseSetup, setSentCaseSetup] = useState<number | null>(null);
   /** Assinatura do debate que já foi enviado: editar depois volta a contar como não salvo. */
   const [sentSig, setSentSig] = useState<string | null>(null);
+  /** Tema do catálogo que está sendo calibrado; null = debate avulso (fora do app de Debates). */
+  const [themeRef, setThemeRef] = useState<{ book_slug: string; theme_key: string } | null>(null);
+  const [bncc, setBncc] = useState(DEFAULT_BOOK.bncc_codes.join(", "));
+  const [boardReload, setBoardReload] = useState(0);
+  /** Como o tema ficou no catálogo do app de Debates no último envio, e os avisos dele. */
+  const [sentMeta, setSentMeta] = useState<"registered" | "failed" | "none" | null>(null);
+  const [sentWarnings, setSentWarnings] = useState<string[]>([]);
+  const debateCard = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   /** Rascunho já gravado para este conteúdo: "Tentar de novo" reenvia o mesmo, sem duplicar. */
   const sentDraftRef = useRef<{ sig: string; id: string } | null>(null);
@@ -103,7 +125,14 @@ export default function DebatePage() {
     if (!id) return;
     setLoadingDest(true);
     try {
-      setMethodologies((await listDestinationMethodologies(id)).items);
+      const items = (await listDestinationMethodologies(id)).items;
+      setMethodologies(items);
+      // Debate usa a metodologia de debate da conta (PROVAR): já vem escolhida quando existe.
+      const provar = items.find((m) => /provar/i.test(`${m.slug ?? ""} ${m.name ?? ""}`));
+      if (provar) {
+        setMethodologyId(String(provar.id));
+        setSteps(sortSteps((await listDestinationMethodologies(id, Number(provar.id))).steps ?? []));
+      }
     } catch (e) {
       addToast({ title: "Falha ao listar as metodologias da conta", description: String(e), color: "danger" });
     } finally {
@@ -171,6 +200,40 @@ export default function DebatePage() {
   }
   const update = (patch: Partial<DebateDraft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
 
+  const book = findDebateBook(themeRef?.book_slug ?? DEFAULT_BOOK.slug) ?? DEFAULT_BOOK;
+  const theme = themeRef ? findDebateTheme(book, themeRef.theme_key) : null;
+
+  /** Escolher um tema no quadro fixa obra, tema, moção e lado iguais aos do app de Debates. */
+  function applyTheme(t: DebateTheme, side: StudentSide) {
+    setThemeRef({ book_slug: book.slug, theme_key: t.key });
+    setBncc(book.bncc_codes.join(", "));
+    setAnchors((a) => ({ ...a, obra: book.obra, tema: t.name, mocao: t.motion, lado_aluno: ladoAlunoFor(side) }));
+    setDraft(null);
+    setSentSig(null);
+    setSentMeta(null);
+    setSentWarnings([]);
+    sentDraftRef.current = null;
+    requestAnimationFrame(() => debateCard.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }
+
+  function pickTheme(t: DebateTheme, side: StudentSide) {
+    const same = themeRef?.theme_key === t.key && studentSideFor(anchors.lado_aluno) === side;
+    if (same) return;
+    // O rascunho processado é de outro tema ou de outro lado: os argumentos não servem.
+    if (draft || text.trim()) {
+      setConfirm({
+        title: `Calibrar "${t.name}" (${studentSideLabel(side).toLowerCase()})?`,
+        message: draft
+          ? "O rascunho que está na tela foi processado para outro tema ou outro lado e será descartado. O material colado continua: troque-o pelo material deste tema antes de processar."
+          : "O material colado continua na tela: confira se é o deste tema antes de processar.",
+        confirmLabel: "Trocar de tema",
+        onConfirm: () => applyTheme(t, side),
+      });
+      return;
+    }
+    applyTheme(t, side);
+  }
+
   const issues = useMemo(() => (draft ? debateDraftIssues(draft, steps) : []), [draft, steps]);
   const lint = useMemo(() => (draft ? findReservedTerms(debateBuyerTexts(draft)) : []), [draft]);
   const lintErrors = lint.filter((i) => i.nivel === "erro");
@@ -192,7 +255,8 @@ export default function DebatePage() {
     setSendStatus("sending");
     setSendError(null);
     try {
-      const sig = JSON.stringify({ draft, difficulty, status, connectionId, methodologyId });
+      const debateMeta = themeRef ? { ...themeRef, bncc_codes: codes(bncc) } : null;
+      const sig = JSON.stringify({ draft, difficulty, status, connectionId, methodologyId, debateMeta });
       const draftId =
         sentDraftRef.current?.sig === sig ? sentDraftRef.current.id : (await createDraftFromText({
         text,
@@ -204,6 +268,7 @@ export default function DebatePage() {
         scenario: {
           generation_mode: "debate",
           debate: draft,
+          debate_meta: debateMeta,
           difficulty,
           methodology_slug: methodology.slug,
           role_play_status_id: status === NO_STATUS ? null : Number(status),
@@ -216,6 +281,10 @@ export default function DebatePage() {
       if (res.failures.length > 0) throw new Error(res.failures.join("\n"));
       const caseSetupId = (res.results?.[0]?.caseSetupId ?? null) as number | null;
       setSentCaseSetup(caseSetupId);
+      const first = (res.results?.[0] ?? {}) as { debateMeta?: "registered" | "failed" | "none"; warnings?: string[] };
+      setSentMeta(first.debateMeta ?? null);
+      setSentWarnings(Array.isArray(first.warnings) ? first.warnings : []);
+      setBoardReload((n) => n + 1);
       setSentSig(JSON.stringify(draft));
       setSendStatus("success");
     } catch (e) {
@@ -234,6 +303,11 @@ export default function DebatePage() {
             Será criado <b>1 roleplay de debate</b> ({draft?.titulo.trim() || draft?.tema}): oferta, contexto,
             persona, {draft?.etapas.length} etapa(s), {(draft?.objecoes.length ?? 0) * 3} contra-argumento(s) nos
             três níveis e {draft?.guardrails.length} regra(s).
+          </span>
+          <span>
+            {theme
+              ? `Entra no tema "${theme.name}" do app de Debates, despublicado: os alunos só veem depois de você publicar pelo quadro.`
+              : "Debate avulso: não entra na estante do app de Debates."}
           </span>
         </span>
       ),
@@ -309,19 +383,59 @@ export default function DebatePage() {
         </div>
       </Card>
 
+      <Card className="p-4 sm:p-6 flex flex-col gap-4">
+        <SectionTitle
+          title={`Calibragem · ${book.title}`}
+          hint="Escolha o tema e o lado do aluno. O quadro mostra o que a conta escolhida já tem."
+        />
+        <ol className="list-decimal pl-5 text-sm text-slate-600 space-y-0.5">
+          <li>Escolha a conta e clique em <b>Calibrar</b> no tema e no lado que faltam.</li>
+          <li>Cole o material daquele tema e daquele lado, dê nome à oponente e processe com IA.</li>
+          <li>Revise o rascunho com o livro aberto e envie. Ele entra na conta fora da vista dos alunos.</li>
+          <li>Teste a oponente numa chamada pelo link do roleplay. Ajuste em Calibração, se precisar.</li>
+          <li>Quando estiver bom, clique em <b>Publicar</b> no quadro: o tema sai de &quot;Em breve&quot; no app de Debates.</li>
+        </ol>
+        <CalibrationBoard
+          connection={connection}
+          book={book}
+          selected={themeRef ? { theme_key: themeRef.theme_key, side: studentSideFor(anchors.lado_aluno) } : null}
+          onPick={pickTheme}
+          reloadKey={boardReload}
+          onConfirm={setConfirm}
+        />
+      </Card>
+
+      <div ref={debateCard} className="scroll-mt-4" />
       <Card className="p-4 sm:p-6 flex flex-col gap-5">
         <SectionTitle
           title="O debate"
           hint="Fixos: a IA usa exatamente estes valores em todas as partes, e nunca os inventa."
         />
+        {theme ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+            <span>
+              Tema do catálogo: <b>{theme.name}</b> (<span className="font-mono">{theme.key}</span>) ·{" "}
+              {studentSideLabel(studentSideFor(anchors.lado_aluno)).toLowerCase()}. Obra, tema e moção ficam iguais aos do app de Debates.
+            </span>
+            <button type="button" className="text-xs font-medium underline" onClick={() => setThemeRef(null)}>
+              Soltar do catálogo
+            </button>
+          </div>
+        ) : (
+          <p className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
+            Debate avulso: sem tema do catálogo, o roleplay é criado na conta mas não aparece na estante do app de Debates.
+            Para calibrar um tema do livro, escolha-o no quadro acima.
+          </p>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Input label="Obra" labelPlacement="outside" placeholder='"Título", de Autor' value={anchors.obra}
-            onValueChange={(v) => updateAnchors({ obra: v })} radius="sm" variant="bordered" classNames={field} />
+            onValueChange={(v) => updateAnchors({ obra: v })} radius="sm" variant="bordered" classNames={field} isReadOnly={Boolean(theme)} />
           <Input label="Tema" labelPlacement="outside" placeholder="Ex.: Terceirização da culpa" value={anchors.tema}
-            onValueChange={(v) => updateAnchors({ tema: v })} radius="sm" variant="bordered" classNames={field} />
+            onValueChange={(v) => updateAnchors({ tema: v })} radius="sm" variant="bordered" classNames={field} isReadOnly={Boolean(theme)} />
         </div>
         <Input label="Moção" labelPlacement="outside" placeholder="A frase que um lado sustenta e o outro contesta"
-          value={anchors.mocao} onValueChange={(v) => updateAnchors({ mocao: v })} radius="sm" variant="bordered" classNames={field} />
+          value={anchors.mocao} onValueChange={(v) => updateAnchors({ mocao: v })} radius="sm" variant="bordered" classNames={field}
+          isReadOnly={Boolean(theme)} />
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <Select
             label="Lado do aluno"
@@ -355,6 +469,10 @@ export default function DebatePage() {
           <SelectItem key="feminino">Feminino</SelectItem>
           <SelectItem key="masculino">Masculino</SelectItem>
         </Select>
+        {theme && (
+          <Input label="Códigos da BNCC" labelPlacement="outside" value={bncc} onValueChange={setBncc}
+            description="Separados por vírgula. Aparecem no resultado do aluno no app de Debates." radius="sm" variant="bordered" classNames={field} />
+        )}
       </Card>
 
       <Card className="p-4 sm:p-6 flex flex-col gap-4">
@@ -502,12 +620,28 @@ export default function DebatePage() {
         onClose={() => setSendOpen(false)}
         sendingLabel="Criando o debate na conta de destino…"
         successTitle={sentCaseSetup ? `Debate criado: roleplay ${sentCaseSetup}` : "Debate criado"}
-        successHint="O rascunho está na Biblioteca."
+        successHint={
+          sentMeta === "registered"
+            ? "Entrou no tema, despublicado. Teste a oponente e publique pelo quadro da calibragem."
+            : sentMeta === "failed"
+              ? "O roleplay foi criado, mas o tema não entrou no catálogo do app de Debates. Veja o aviso na tela."
+              : "O rascunho está na Biblioteca."
+        }
       />
       {sendStatus === "success" && !sendOpen && (
-        <p className="text-sm text-slate-600">
-          Enviado. Veja na <Link href="/biblioteca" className="text-[#2E63CD] hover:underline">Biblioteca</Link>.
-        </p>
+        <div className="flex flex-col gap-2 text-sm text-slate-600">
+          <p>
+            Enviado{sentCaseSetup ? `: roleplay ${sentCaseSetup}` : ""}. Veja na{" "}
+            <Link href="/biblioteca" className="text-[#2E63CD] hover:underline">Biblioteca</Link>.
+            {sentMeta === "registered" && " O tema aparece no quadro como \"Em calibragem\": teste a oponente e publique por lá."}
+          </p>
+          {sentWarnings.length > 0 && (
+            <div className="rounded-sm bg-amber-50 p-3 text-amber-900">
+              <p className="font-medium">Avisos do envio</p>
+              {sentWarnings.map((w, i) => <p key={i}>{w}</p>)}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

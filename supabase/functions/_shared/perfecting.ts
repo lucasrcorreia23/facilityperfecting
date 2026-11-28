@@ -2786,3 +2786,40 @@ export async function listStepKnowledgeLinks(
         : [],
     }));
 }
+
+// ── Cadastro de debates (`debates.debate_meta`) ─────────────────────────
+// É o que faz um roleplay de debate aparecer num tema da estante do app de Debates.
+// Rotas de superadmin: servem o token do superadmin e o do "entrar como".
+
+/** Cadastros de debate de uma organização (todos os livros, ou só um). */
+export async function listDebateMeta(
+  env: PerfectingEnv,
+  token: string,
+  filter: { organizationId: number; bookSlug?: string | null },
+): Promise<unknown> {
+  const params = new URLSearchParams({ organization_id: String(filter.organizationId) });
+  if (filter.bookSlug) params.set("book_slug", filter.bookSlug);
+  return await getJson<unknown>(`${apiBase(env)}/superadmin/debates/meta?${params}`, token);
+}
+
+/**
+ * Grava o cadastro de um roleplay de debate. O PUT substitui o cadastro inteiro, e
+ * `published` é obrigatório lá: quem chama manda sempre o corpo completo. Publicar é
+ * recusado (400/409) se o roleplay não tiver persona fixa, agente de voz e uma única
+ * metodologia, ou se o lado daquele tema já tiver outro roleplay publicado.
+ */
+export async function putDebateMeta(
+  env: PerfectingEnv,
+  token: string,
+  caseSetupId: number,
+  body: {
+    book_slug: string;
+    theme_key: string;
+    motion: string;
+    student_side: "ataque" | "defesa";
+    bncc_codes: string[];
+    published: boolean;
+  },
+): Promise<unknown> {
+  return await putJson<unknown>(`${apiBase(env)}/superadmin/debates/meta/${caseSetupId}`, token, body);
+}

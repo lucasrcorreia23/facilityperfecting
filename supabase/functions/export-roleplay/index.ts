@@ -154,7 +154,12 @@ async function attachProdPersona(
 async function exportDraft(
   draftId: string,
   progress: { created: SendCreated },
-): Promise<{ caseSetupId: number }> {
+): Promise<{
+  caseSetupId: number;
+  /** Só no debate: como o tema ficou no catálogo do app de Debates, e os avisos do envio. */
+  debateMeta?: "registered" | "failed" | "none";
+  warnings?: string[];
+}> {
   const { data: draft, error } = await db
     .from("roleplay_drafts")
     .select("*, offers(*), contexts(*), connections(*)")
@@ -261,7 +266,8 @@ async function exportDraft(
     // tudo como editado. O manifesto (versão, diretrizes) continua registrado.
     await recordGenerations(db, { ...draft, generation_output: null }, [result.caseSetupId]);
     await setJob({ state: "done", finished_at: new Date().toISOString(), error_detail: detail });
-    return { caseSetupId: result.caseSetupId };
+    // A tela do debate mostra os avisos e se o tema entrou no catálogo do app de Debates.
+    return { caseSetupId: result.caseSetupId, debateMeta: result.debateMeta, warnings: result.warnings };
   }
 
   // resolver call_context: scenario do draft → default global. Sem fallback: cair no
@@ -812,8 +818,14 @@ Deno.serve(async (req) => {
 
     const progress: { created: SendCreated } = { created: {} };
     try {
-      const { caseSetupId } = await exportDraft(id, progress);
-      results.push({ draftId: id, ok: true, caseSetupId });
+      const { caseSetupId, debateMeta, warnings } = await exportDraft(id, progress);
+      results.push({
+        draftId: id,
+        ok: true,
+        caseSetupId,
+        ...(debateMeta ? { debateMeta } : {}),
+        ...(warnings && warnings.length > 0 ? { warnings } : {}),
+      });
     } catch (e) {
       // Com o que já foi criado na conta: o reenvio retoma por aqui, e quem precisar
       // desfazer à mão sabe quais ids apagar.
