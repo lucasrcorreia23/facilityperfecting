@@ -10,7 +10,7 @@ import {
   PerfectingError,
   putDebateMeta,
 } from "../_shared/perfecting.ts";
-import { debateMetaIssues, type DebateMetaPayload, parseDebateMetaItems } from "../_shared/debate-catalog.ts";
+import { runDebateMetaAction } from "../_shared/debate-meta-actions.ts";
 
 const db = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -55,64 +55,15 @@ Deno.serve(async (req) => {
     const orgId = Number(connection.org_id);
     const token = await loginSuperadmin(env);
 
-    if (action === "list") {
-      const bookSlug = typeof body.bookSlug === "string" && body.bookSlug ? body.bookSlug : null;
-      const items = parseDebateMetaItems(await listDebateMeta(env, token, { organizationId: orgId, bookSlug }));
-      return json({ ok: true, items });
-    }
-
-    const caseSetupId = Number(body.caseSetupId);
-    if (!Number.isInteger(caseSetupId) || caseSetupId <= 0) {
-      return json({ ok: false, error: "roleplay inválido" }, 400);
-    }
-
-    if (action === "set_published") {
-      if (typeof body.published !== "boolean") return json({ ok: false, error: "diga se publica ou despublica" }, 400);
-      const current = parseDebateMetaItems(await listDebateMeta(env, token, { organizationId: orgId }))
-        .find((i) => i.case_setup_id === caseSetupId);
-      if (!current) {
-        return json({ ok: false, error: `o roleplay ${caseSetupId} não tem cadastro de debate nesta conta` }, 404);
-      }
-      const payload: DebateMetaPayload = {
-        book_slug: current.book_slug,
-        theme_key: current.theme_key,
-        motion: current.motion,
-        student_side: current.student_side,
-        bncc_codes: current.bncc_codes,
-        published: body.published,
-      };
-      const saved = parseDebateMetaItems([await putDebateMeta(env, token, caseSetupId, payload)])[0] ?? null;
-      return json({ ok: true, item: saved });
-    }
-
-    if (action === "register") {
-      const p = (body.payload ?? {}) as Record<string, unknown>;
-      const payload: DebateMetaPayload = {
-        book_slug: String(p.book_slug ?? "").trim(),
-        theme_key: String(p.theme_key ?? "").trim(),
-        motion: String(p.motion ?? "").trim(),
-        student_side: p.student_side === "defesa" ? "defesa" : "ataque",
-        bncc_codes: Array.isArray(p.bncc_codes) ? p.bncc_codes.map((c) => String(c ?? "").trim()).filter(Boolean) : [],
-        // Registrar nunca publica: publicar é sempre o `set_published`, com confirmação na tela.
-        published: false,
-      };
-      if (p.student_side !== "ataque" && p.student_side !== "defesa") {
-        return json({ ok: false, error: "lado do aluno inválido" }, 400);
-      }
-      const issues = debateMetaIssues(payload);
-      if (issues.length > 0) return json({ ok: false, error: { message: "cadastro inválido", issues } }, 422);
-      // O PUT grava o cadastro na organização DONA do roleplay, seja ela qual for. Antes de
-      // gravar, confere pela lista da própria conta (com o gestor dela) que o roleplay é dela.
-      const { token: orgToken } = await authenticateConnection(connection);
-      const own = (await listOrganizationCaseSetups(env, orgToken)).some((c) => Number(c.id) === caseSetupId);
-      if (!own) {
-        return json({ ok: false, error: `o roleplay ${caseSetupId} não é desta conta: nada foi gravado` }, 404);
-      }
-      const saved = parseDebateMetaItems([await putDebateMeta(env, token, caseSetupId, payload)])[0] ?? null;
-      return json({ ok: true, item: saved });
-    }
-
-    return json({ ok: false, error: `ação desconhecida: ${action}` }, 400);
+    const result = await runDebateMetaAction(action, body, orgId, {
+      listDebateMeta: (filter) => listDebateMeta(env, token, filter),
+      putDebateMeta: (caseSetupId, payload) => putDebateMeta(env, token, caseSetupId, payload),
+      listOwnCaseSetups: async () => {
+        const { token: orgToken } = await authenticateConnection(connection);
+        return listOrganizationCaseSetups(env, orgToken);
+      },
+    });
+    return json(result.body, result.status);
   } catch (e) {
     if (e instanceof PerfectingError) {
       return json({ ok: false, error: { status: e.status, detail: e.detail } }, e.status >= 400 && e.status < 500 ? e.status : 502);
