@@ -49,6 +49,7 @@ import {
   difficultyLevelIdFor,
   getCaseSetupRaw,
   listAvatarVoiceLinks,
+  listCaseSetupMethodologies,
   listCallContexts,
   listMethodologySteps,
   listObjectionTypes,
@@ -67,6 +68,7 @@ import {
   resolveMethodologyId,
   roleplayStatusIdFrom,
   runCaseSetupRepairStep,
+  setCaseSetupMethodologies,
 } from "./perfecting.ts";
 import { debateMetaIssues, debateMetaPayload, parseDebateMetaRef } from "./debate-catalog.ts";
 import { debateLengthChecks, lengthIssues } from "./perfecting-limits.ts";
@@ -242,6 +244,18 @@ export async function exportDebateDraft(
   // e sem conteúdo. O status escolhido entra no fim. Se o envio cair no meio, fica
   // escondido (revisão do 273, 08/11/2026).
   warnings.push(...(await applyRoleplayStatus(env, token, [caseSetupId], IN_DEVELOPMENT)).warnings);
+
+  // Publicar no app de Debates exige exatamente uma metodologia aplicada ao roleplay
+  // (sem ela a nota do debate sai vazia). O create recebe `methodology_ids`; aqui só se
+  // confere que o vínculo ficou e, se não ficou, refaz. Falha vira aviso, não aborto.
+  try {
+    const linked = await listCaseSetupMethodologies(env, token, caseSetupId);
+    if (linked.length !== 1 || linked[0].id !== methodologyId) {
+      await setCaseSetupMethodologies(env, token, caseSetupId, [methodologyId]);
+    }
+  } catch (e) {
+    warnings.push(`não deu para conferir a metodologia do roleplay (${reason(e)}): sem ela a publicação é recusada`);
+  }
 
   await setStep("step_knowledge");
   const stepBodies = debateStepKnowledgeInputs(debate, steps, personaId);

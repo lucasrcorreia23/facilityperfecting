@@ -1,8 +1,10 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { corsHeaders, json } from "../_shared/cors.ts";
 import { requireUser } from "../_shared/auth.ts";
+import { authenticateConnection } from "../_shared/destination.ts";
 import {
   listDebateMeta,
+  listOrganizationCaseSetups,
   loginSuperadmin,
   parsePerfectingEnv,
   PerfectingError,
@@ -45,7 +47,7 @@ Deno.serve(async (req) => {
 
     const { data: connection, error } = await db
       .from("connections")
-      .select("id, environment, org_id")
+      .select("id, environment, org_id, target_user_id, default_user_group_id")
       .eq("id", connectionId)
       .single();
     if (error || !connection) return json({ ok: false, error: "conexão não encontrada" }, 404);
@@ -99,15 +101,14 @@ Deno.serve(async (req) => {
       }
       const issues = debateMetaIssues(payload);
       if (issues.length > 0) return json({ ok: false, error: { message: "cadastro inválido", issues } }, 422);
-      // O PUT grava o cadastro na organização DONA do roleplay. Um id de outra conta
-      // gravaria lá: confere, pela resposta, que o roleplay é desta conexão.
-      const saved = parseDebateMetaItems([await putDebateMeta(env, token, caseSetupId, payload)])[0] ?? null;
-      if (saved && saved.organization_id !== orgId) {
-        return json({
-          ok: false,
-          error: `o roleplay ${caseSetupId} é de outra conta (organização ${saved.organization_id}): o cadastro foi gravado lá, despublicado. Avise quem cuida dessa conta.`,
-        }, 409);
+      // O PUT grava o cadastro na organização DONA do roleplay, seja ela qual for. Antes de
+      // gravar, confere pela lista da própria conta (com o gestor dela) que o roleplay é dela.
+      const { token: orgToken } = await authenticateConnection(connection);
+      const own = (await listOrganizationCaseSetups(env, orgToken)).some((c) => Number(c.id) === caseSetupId);
+      if (!own) {
+        return json({ ok: false, error: `o roleplay ${caseSetupId} não é desta conta: nada foi gravado` }, 404);
       }
+      const saved = parseDebateMetaItems([await putDebateMeta(env, token, caseSetupId, payload)])[0] ?? null;
       return json({ ok: true, item: saved });
     }
 

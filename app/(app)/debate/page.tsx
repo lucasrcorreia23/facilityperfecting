@@ -24,6 +24,7 @@ import {
   invokeExport,
   listDestinationMethodologies,
   processDebateImport,
+  registerDebateMeta,
   uploadAndExtract,
 } from "@/app/lib/db";
 import type { GeneratorManifest, Methodology } from "@/app/lib/types";
@@ -293,6 +294,29 @@ export default function DebatePage() {
     }
   }
 
+  /** O roleplay entrou na conta, mas o cadastro do tema falhou: tenta só o cadastro de novo. */
+  const [retryingMeta, setRetryingMeta] = useState(false);
+  async function retryMeta() {
+    if (!draft || !themeRef || !sentCaseSetup) return;
+    setRetryingMeta(true);
+    try {
+      await registerDebateMeta(connectionId, sentCaseSetup, {
+        book_slug: themeRef.book_slug,
+        theme_key: themeRef.theme_key,
+        motion: draft.mocao.trim(),
+        student_side: studentSideFor(draft.lado_aluno),
+        bncc_codes: codes(bncc),
+      });
+      setSentMeta("registered");
+      setBoardReload((n) => n + 1);
+      addToast({ title: "Tema cadastrado", description: `Roleplay ${sentCaseSetup}, despublicado.`, color: "success" });
+    } catch (e) {
+      addToast({ title: "O cadastro do tema falhou de novo", description: e instanceof Error ? e.message : String(e), color: "danger" });
+    } finally {
+      setRetryingMeta(false);
+    }
+  }
+
   function askSend() {
     setConfirm({
       title: "Criar 1 roleplay de debate nesta conta?",
@@ -392,7 +416,10 @@ export default function DebatePage() {
           <li>Escolha a conta e clique em <b>Calibrar</b> no tema e no lado que faltam.</li>
           <li>Cole o material daquele tema e daquele lado, dê nome à oponente e processe com IA.</li>
           <li>Revise o rascunho com o livro aberto e envie. Ele entra na conta fora da vista dos alunos.</li>
-          <li>Teste a oponente numa chamada pelo link do roleplay. Ajuste em Calibração, se precisar.</li>
+          <li>
+            Teste a oponente numa chamada: abra o link do roleplay no quadro, logado na conta (pelo admin, &quot;Acessar como
+            Admin&quot;). Ajuste em Calibração, se precisar.
+          </li>
           <li>Quando estiver bom, clique em <b>Publicar</b> no quadro: o tema sai de &quot;Em breve&quot; no app de Debates.</li>
         </ol>
         <CalibrationBoard
@@ -635,6 +662,17 @@ export default function DebatePage() {
             <Link href="/biblioteca" className="text-[#2E63CD] hover:underline">Biblioteca</Link>.
             {sentMeta === "registered" && " O tema aparece no quadro como \"Em calibragem\": teste a oponente e publique por lá."}
           </p>
+          {sentMeta === "failed" && themeRef && sentCaseSetup && (
+            <div className="flex flex-wrap items-center gap-3 rounded-sm bg-red-50 p-3 text-red-800">
+              <span>
+                O roleplay {sentCaseSetup} está na conta, mas não entrou no tema: ele não aparece no quadro nem no app de
+                Debates. Não envie de novo (criaria outro roleplay); refaça só o cadastro.
+              </span>
+              <Button variant="secondary" size="sm" onPress={() => void retryMeta()} isLoading={retryingMeta}>
+                Cadastrar o tema de novo
+              </Button>
+            </div>
+          )}
           {sentWarnings.length > 0 && (
             <div className="rounded-sm bg-amber-50 p-3 text-amber-900">
               <p className="font-medium">Avisos do envio</p>
