@@ -124,7 +124,7 @@ export function CalibrationBoard({ connection, book, selected, onPick, reloadKey
   }
 
   if (!connection) {
-    return <p className="text-sm text-slate-500">Escolha a conta acima para ver os temas e o que já está calibrado nela.</p>;
+    return <p className="text-sm text-slate-500">Escolha a conta para ver os temas.</p>;
   }
 
   return (

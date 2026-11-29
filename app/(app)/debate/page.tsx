@@ -43,6 +43,7 @@ import {
 import { describeBuyerTextIssue, findReservedTerms } from "@/supabase/functions/_shared/buyer-text-lint";
 import {
   DEBATE_BOOKS,
+  type DebateBook,
   type DebateTheme,
   findDebateBook,
   findDebateTheme,
@@ -74,8 +75,6 @@ const EMPTY_ANCHORS: DebateAnchors = {
 const LAST_CONNECTION_KEY = "facility:debate:last-connection";
 const lines = (v: string) => v.split("\n").map((s) => s.trim()).filter(Boolean);
 const codes = (v: string) => v.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
-/** Livro da calibragem. Hoje há um só no catálogo; o seletor aparece quando houver dois. */
-const DEFAULT_BOOK = DEBATE_BOOKS[0];
 
 /**
  * Debate: o aluno debate com uma oponente de IA a partir de uma obra. Vai para a
@@ -110,7 +109,12 @@ export default function DebatePage() {
   const [sentSig, setSentSig] = useState<string | null>(null);
   /** Tema do catálogo que está sendo calibrado; null = debate avulso (fora do app de Debates). */
   const [themeRef, setThemeRef] = useState<{ book_slug: string; theme_key: string } | null>(null);
-  const [bncc, setBncc] = useState(DEFAULT_BOOK.bncc_codes.join(", "));
+  /**
+   * Livro escolhido. Começa vazio de propósito, mesmo com um só no catálogo, e não é
+   * lembrado entre visitas: quem cria o debate escolhe o livro toda vez.
+   */
+  const [bookSlug, setBookSlug] = useState("");
+  const [bncc, setBncc] = useState("");
   const [boardReload, setBoardReload] = useState(0);
   /** Como o tema ficou no catálogo do app de Debates no último envio, e os avisos dele. */
   const [sentMeta, setSentMeta] = useState<"registered" | "failed" | "none" | null>(null);
@@ -203,7 +207,7 @@ export default function DebatePage() {
   const anchorsReady =
     anchors.obra.trim() && anchors.tema.trim() && anchors.mocao.trim() && anchors.oponente_nome.trim() &&
     Number.isInteger(anchors.oponente_idade) && anchors.oponente_idade >= 8;
-  const canProcess = Boolean(connectionId && steps.length > 0 && anchorsReady && text.trim());
+  const canProcess = Boolean(connectionId && bookSlug && steps.length > 0 && anchorsReady && text.trim());
 
   /** Processa o material com IA. Devolve o rascunho (e o manifesto), ou null se falhou. */
   async function handleProcess(): Promise<{ draft: DebateDraft; generator: GeneratorManifest | null } | null> {
@@ -284,19 +288,60 @@ export default function DebatePage() {
   }
   const update = (patch: Partial<DebateDraft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
 
-  const book = findDebateBook(themeRef?.book_slug ?? DEFAULT_BOOK.slug) ?? DEFAULT_BOOK;
+  const book = findDebateBook(bookSlug);
   const theme = themeRef ? findDebateTheme(book, themeRef.theme_key) : null;
 
-  /** Escolher um tema no quadro fixa obra, tema, moção e lado iguais aos do app de Debates. */
-  function applyTheme(t: DebateTheme, side: StudentSide) {
-    setThemeRef({ book_slug: book.slug, theme_key: t.key });
-    setBncc(book.bncc_codes.join(", "));
-    setAnchors((a) => ({ ...a, obra: book.obra, tema: t.name, mocao: t.motion, lado_aluno: ladoAlunoFor(side) }));
+  /** O que foi gerado ou enviado vale para um livro, um tema e um lado: trocar qualquer um zera. */
+  function resetGenerated() {
     setDraft(null);
     setSentSig(null);
     setSentMeta(null);
     setSentWarnings([]);
     sentDraftRef.current = null;
+  }
+
+  /** Trocar de livro solta o tema: o quadro, a obra e os códigos da BNCC passam a ser os do livro novo. */
+  function applyBook(next: DebateBook) {
+    const hadTheme = themeRef !== null;
+    setBookSlug(next.slug);
+    setThemeRef(null);
+    setBncc(next.bncc_codes.join(", "));
+    // Tema e moção do catálogo eram do livro anterior; os digitados à mão (debate avulso) ficam.
+    // A obra digitada à mão também fica; só a vazia ou a do livro anterior é trocada.
+    const previousObra = book?.obra ?? "";
+    setAnchors((a) => ({
+      ...a,
+      obra: !a.obra.trim() || a.obra === previousObra ? next.obra : a.obra,
+      ...(hadTheme ? { tema: "", mocao: "" } : {}),
+    }));
+    resetGenerated();
+  }
+
+  function pickBook(slug: string) {
+    const next = findDebateBook(slug);
+    if (!next || next.slug === bookSlug) return;
+    // Na primeira escolha não há nada de outro livro na tela para perder.
+    if (bookSlug && (draft || text.trim())) {
+      setConfirm({
+        title: `Trocar para "${next.title}"?`,
+        message: draft
+          ? "O rascunho que está na tela foi processado para outro livro e será descartado. O material colado continua: troque-o pelo material do livro novo antes de processar."
+          : "O material colado continua na tela: confira se é o do livro novo antes de processar.",
+        confirmLabel: "Trocar de livro",
+        onConfirm: () => applyBook(next),
+      });
+      return;
+    }
+    applyBook(next);
+  }
+
+  /** Escolher um tema no quadro fixa obra, tema, moção e lado iguais aos do app de Debates. */
+  function applyTheme(t: DebateTheme, side: StudentSide) {
+    if (!book) return;
+    setThemeRef({ book_slug: book.slug, theme_key: t.key });
+    setBncc(book.bncc_codes.join(", "));
+    setAnchors((a) => ({ ...a, obra: book.obra, tema: t.name, mocao: t.motion, lado_aluno: ladoAlunoFor(side) }));
+    resetGenerated();
     requestAnimationFrame(() => debateCard.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }
 
@@ -329,7 +374,8 @@ export default function DebatePage() {
   // gravado antes do envio.
   const draftSig = useMemo(() => (draft ? JSON.stringify(draft) : null), [draft]);
   const hasContent = Boolean(
-    text.trim() || draft || anchors.obra.trim() || anchors.tema.trim() || anchors.mocao.trim(),
+    // A obra que veio só da escolha do livro não é conteúdo digitado.
+    text.trim() || draft || (anchors.obra.trim() && anchors.obra !== book?.obra) || anchors.tema.trim() || anchors.mocao.trim(),
   );
   useUnsavedGuard(hasContent && !(sentSig !== null && sentSig === draftSig));
 
@@ -432,29 +478,28 @@ export default function DebatePage() {
   const showReview = reviewOpen || issues.length > 0 || lintErrors.length > 0;
 
   return (
-    <div className="flex flex-col gap-6 max-w-4xl">
+    <div className="flex flex-col gap-8 max-w-4xl">
       <PageHeader
         title="Debate"
-        description="Roleplay de debate: o aluno debate com uma oponente de IA a partir de uma obra. Vai para a conta no motor de debate, com persona, conteúdo por etapa, contra-argumentos e regras."
+        description="O aluno debate com uma oponente de IA a partir de um livro."
       />
 
-      <Card className="p-4 sm:p-6 flex flex-col gap-4">
-        <SectionTitle title="1. Conta" hint="Onde o debate é criado. A última conta usada já vem escolhida." />
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <ConnectionPicker
-            connections={connections}
-            value={connectionId}
-            onChange={(id) => void changeConnection(id)}
-            loadError={connectionsError}
-            onRetry={reloadConnections}
-            isRequired
-          />
-        </div>
+      <Card className="p-5 sm:p-8 flex flex-col gap-6">
+        <SectionTitle title="1. Conta" />
+        <ConnectionPicker
+          connections={connections}
+          value={connectionId}
+          onChange={(id) => void changeConnection(id)}
+          loadError={connectionsError}
+          onRetry={reloadConnections}
+          isRequired
+          sideBySide
+        />
         <details className="text-sm">
           <summary className="cursor-pointer text-slate-500 hover:text-slate-700">
             Opções da conta{methodology ? ` · ${methodology.name}` : ""}
           </summary>
-          <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-x-4 gap-y-6">
           <Select
             label="Metodologia"
             labelPlacement="outside-top"
@@ -510,25 +555,48 @@ export default function DebatePage() {
         )}
       </Card>
 
-      <Card className="p-4 sm:p-6 flex flex-col gap-4">
-        <SectionTitle
-          title={`2. Tema · ${book.title}`}
-          hint="Clique em Calibrar no tema e no lado do aluno. O quadro mostra o que a conta já tem."
-        />
-        <CalibrationBoard
-          connection={connection}
-          book={book}
-          selected={themeRef ? { theme_key: themeRef.theme_key, side: studentSideFor(anchors.lado_aluno) } : null}
-          onPick={pickTheme}
-          reloadKey={boardReload}
-          onConfirm={setConfirm}
-        />
+      <Card className="p-5 sm:p-8 flex flex-col gap-6">
+        <SectionTitle title="2. Livro e tema" />
+        <div>
+          <Select
+            label="Livro"
+            labelPlacement="outside-top"
+            placeholder="Escolha o livro"
+            isRequired
+            disallowEmptySelection
+            selectedKeys={bookSlug ? [bookSlug] : []}
+            onSelectionChange={(k) => pickBook(String(Array.from(k)[0] ?? ""))}
+            radius="sm"
+            variant="bordered"
+            classNames={managerSelectClassNames}
+          >
+            {DEBATE_BOOKS.map((b) => (
+              <SelectItem key={b.slug} textValue={`${b.title}, de ${b.author}`} description={b.author}>
+                {b.title}
+              </SelectItem>
+            ))}
+          </Select>
+        </div>
+        {book ? (
+          <CalibrationBoard
+            connection={connection}
+            book={book}
+            selected={themeRef ? { theme_key: themeRef.theme_key, side: studentSideFor(anchors.lado_aluno) } : null}
+            onPick={pickTheme}
+            reloadKey={boardReload}
+            onConfirm={setConfirm}
+          />
+        ) : (
+          <p className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
+            Escolha o livro para ver os temas.
+          </p>
+        )}
       </Card>
 
       <div ref={debateCard} className="scroll-mt-4" />
 
-      <Card className="p-4 sm:p-6 flex flex-col gap-4">
-        <SectionTitle title="3. Material" hint="Cole o material deste tema e deste lado (ou envie PDF, DOCX). É tudo o que a IA usa." />
+      <Card className="p-5 sm:p-8 flex flex-col gap-6">
+        <SectionTitle title="3. Material" />
         {theme ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
             <span>
@@ -538,15 +606,14 @@ export default function DebatePage() {
               Soltar do catálogo
             </button>
           </div>
-        ) : (
+        ) : book ? (
           <p className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
-            Nenhum tema escolhido. Escolha um no quadro acima, ou preencha obra, tema e moção em &quot;Detalhes&quot; para um
-            debate avulso (que não aparece na estante do app de Debates).
+            Sem tema do quadro, o debate é avulso: não aparece no app de Debates.
           </p>
-        )}
+        ) : null}
         <Textarea value={text} onValueChange={setText} minRows={6} radius="sm" variant="bordered"
-          placeholder="Cole o material aqui" classNames={{ input: "h-48 overflow-y-auto resize-y" }} />
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          placeholder="Cole o material deste tema e deste lado" classNames={{ input: "h-48 overflow-y-auto resize-y" }} />
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-x-4 gap-y-6">
           <div className="md:col-span-2">
           <Input label="Nome da oponente" labelPlacement="outside" value={anchors.oponente_nome}
             onValueChange={(v) => updateAnchors({ oponente_nome: v })} radius="sm" variant="bordered" classNames={field} />
@@ -566,12 +633,9 @@ export default function DebatePage() {
           <SelectItem key="masculino">Masculino</SelectItem>
         </Select>
         </div>
-        <p className="-mt-2 text-xs text-slate-500">
-          A oponente entra com este nome em todas as falas. Se o material trouxer outra, troque aqui antes de gerar.
-        </p>
         <details className="text-sm" open={!theme}>
           <summary className="cursor-pointer text-slate-500 hover:text-slate-700">Detalhes</summary>
-          <div className="mt-3 flex flex-col gap-4">
+          <div className="mt-4 flex flex-col gap-6">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Input label="Obra" labelPlacement="outside" placeholder='"Título", de Autor' value={anchors.obra}
             onValueChange={(v) => updateAnchors({ obra: v })} radius="sm" variant="bordered" classNames={field} isReadOnly={Boolean(theme)} />
@@ -596,7 +660,7 @@ export default function DebatePage() {
           </Select>
               {theme && (
           <Input label="Códigos da BNCC" labelPlacement="outside" value={bncc} onValueChange={setBncc}
-            description="Separados por vírgula. Aparecem no resultado do aluno no app de Debates." radius="sm" variant="bordered" classNames={field} />
+            description="Separados por vírgula." radius="sm" variant="bordered" classNames={field} />
               )}
             </div>
           </div>
@@ -626,6 +690,7 @@ export default function DebatePage() {
           <p className="text-xs text-slate-500">
             Falta: {[
               !connectionId && "a conta",
+              !bookSlug && "o livro",
               connectionId && steps.length === 0 && "a metodologia da conta",
               !(anchors.obra.trim() && anchors.tema.trim() && anchors.mocao.trim()) && "o tema",
               !anchors.oponente_nome.trim() && "o nome da oponente",
@@ -635,12 +700,12 @@ export default function DebatePage() {
         )}
         {justSent && (
           <p className="text-sm text-emerald-800">
-            Criado{sentCaseSetup ? `: roleplay ${sentCaseSetup}` : ""}. Para o próximo, clique em Calibrar em outro tema ou lado no quadro.
+            Criado{sentCaseSetup ? `: roleplay ${sentCaseSetup}` : ""}. Para o próximo, escolha outro tema ou lado no quadro.
           </p>
         )}
         {processing && (
           <p className="text-xs text-slate-500">
-            A IA está montando a oponente e as etapas. Costuma levar de um a dois minutos; pode deixar a aba aberta.
+            Costuma levar de um a dois minutos.
           </p>
         )}
       </Card>
@@ -655,7 +720,7 @@ export default function DebatePage() {
           </summary>
           <div className="mt-6 flex flex-col gap-6">
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
-            <SectionTitle title="Roleplay" hint="O que o aluno vê no card e no fim da chamada." />
+            <SectionTitle title="Roleplay" />
             <Input label="Título" labelPlacement="outside" value={draft.titulo} onValueChange={(v) => update({ titulo: v })}
               radius="sm" variant="bordered" classNames={field} />
             <Textarea label="Descrição para o aluno" labelPlacement="outside" value={draft.descricao}
@@ -671,7 +736,7 @@ export default function DebatePage() {
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
-            <SectionTitle title={`Oponente: ${draft.oponente_nome}`} hint={`Entra no prompt como "Você é ${draft.oponente_nome}, {descrição}".`} />
+            <SectionTitle title={`Oponente: ${draft.oponente_nome}`} />
             <Input label="Descrição" labelPlacement="outside" value={draft.oponente_descricao}
               onValueChange={(v) => update({ oponente_descricao: v })} radius="sm" variant="bordered" classNames={field} />
             <Input label="Papel no debate" labelPlacement="outside" value={draft.oponente_papel}
@@ -687,14 +752,14 @@ export default function DebatePage() {
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
-            <SectionTitle title="O que o aluno lê antes de começar" hint="A instrução vale para todas as etapas; cada etapa acrescenta o foco." />
+            <SectionTitle title="O que o aluno lê antes de começar" />
             <Textarea label="Instrução ao aluno" labelPlacement="outside" value={draft.instrucao_aluno}
               onValueChange={(v) => update({ instrucao_aluno: v })} minRows={2} radius="sm" variant="bordered" />
             <TopicList label="Cartão do aluno" items={draft.briefing} onChange={(briefing) => update({ briefing })} />
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-6">
-            <SectionTitle title="Etapas" hint="Cada etapa é um debate inteiro com foco num critério da metodologia." />
+            <SectionTitle title="Etapas" />
             {draft.etapas.map((e, i) => (
               <div key={e.ordem} className="flex flex-col gap-3 border-t border-slate-200 pt-4 first:border-t-0 first:pt-0">
                 <p className="text-base font-medium text-slate-800">{e.ordem}. {e.nome}</p>
@@ -714,7 +779,7 @@ export default function DebatePage() {
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
-            <SectionTitle title="Contra-argumentos" hint="Entram nos três níveis. Quando ceder é só da oponente: nunca é dito ao aluno." />
+            <SectionTitle title="Contra-argumentos" hint="“Quando ceder” nunca é dito ao aluno." />
             <ObjectionListEditor
               items={draft.objecoes.map((o) => ({ ...o, tipo: "" }))}
               onChange={(next) => update({ objecoes: next.map((o) => ({ titulo: o.titulo, fala_exemplo: o.fala_exemplo, detalhes: o.detalhes, ceder_se: o.ceder_se })) })}
@@ -724,13 +789,13 @@ export default function DebatePage() {
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-4">
-            <SectionTitle title="Regras" hint="Valem o debate inteiro. As de segurança e idade a plataforma já põe." />
+            <SectionTitle title="Regras" hint="As de segurança e idade a plataforma já põe." />
             <GuardrailListEditor items={draft.guardrails} onChange={(guardrails) => update({ guardrails })} editableNames
               newItem={() => ({ nome: "", instrucao: "" })} />
           </Card>
 
           <Card className="p-4 sm:p-6 flex flex-col gap-3">
-            <SectionTitle title="Avaliação no feedback" hint="Módulos que entram na nota deste roleplay." />
+            <SectionTitle title="Avaliação no feedback" />
             <div className="flex flex-wrap gap-4">
               {DEBATE_FEEDBACK_MODULES.map((m) => (
                 <Checkbox key={m.key} size="sm" isSelected={draft.feedback_modulos[m.key]}

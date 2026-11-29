@@ -33,6 +33,7 @@ export function ConnectionPicker({
   loadError,
   onRetry,
   productionHint = "Conta de produção: o que for enviado aparece para o cliente.",
+  sideBySide,
   className,
 }: {
   /** null = ainda carregando. */
@@ -49,6 +50,8 @@ export function ConnectionPicker({
   onRetry?: () => void;
   /** Aviso sob o seletor quando a conta escolhida é de produção; null esconde. */
   productionHint?: string | null;
+  /** Busca e seletor na mesma linha (telas largas), para quando o seletor ocupa a largura toda do cartão. */
+  sideBySide?: boolean;
   className?: string;
 }) {
   const labelId = useId();
@@ -73,6 +76,7 @@ export function ConnectionPicker({
         {isRequired && <span className="text-red-600"> *</span>}
       </span>
 
+      <div className={sideBySide && searchable ? "grid grid-cols-1 gap-3 md:grid-cols-2" : "flex flex-col gap-2"}>
       {searchable && (
         <label className="flex min-h-[44px] items-center gap-2 rounded-sm border border-slate-200 bg-white px-3 focus-within:border-slate-300 sm:min-h-[40px]">
           <MagnifyingGlassIcon className="h-4 w-4 shrink-0 text-slate-400" />
@@ -127,6 +131,7 @@ export function ConnectionPicker({
           </SelectItem>
         )}
       </Select>
+      </div>
 
       {loadError ? (
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-red-700">
